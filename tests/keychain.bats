@@ -59,12 +59,16 @@ case "$sub" in
     while [ "$#" -gt 0 ]; do
       if [ "$1" = -s ]; then svc="${2:-}"; shift 2 2>/dev/null || break; else shift; fi
     done
-    if grep -qxF -- "$svc" "$db" 2>/dev/null; then
-      grep -vxF -- "$svc" "$db" > "$db.tmp" 2>/dev/null || true
-      mv -f "$db.tmp" "$db"
-      exit 0
-    fi
-    exit 44 ;;
+    # Like the real tool, delete at most ONE matching item per call, so a caller
+    # must loop to clear duplicates.
+    removed=0
+    : > "$db.tmp"
+    while IFS= read -r l; do
+      if [ "$removed" = 0 ] && [ "$l" = "$svc" ]; then removed=1; continue; fi
+      printf '%s\n' "$l" >> "$db.tmp"
+    done < "$db"
+    mv -f "$db.tmp" "$db"
+    [ "$removed" = 1 ] && exit 0 || exit 44 ;;
   dump-keychain)
     while IFS= read -r line; do
       [ -n "$line" ] && printf '    "svce"<blob>="%s"\n' "$line"
@@ -97,6 +101,18 @@ db_has() { grep -qxF -- "$1" "$FAKE_KEYCHAIN_DB"; }
   [ ! -d "$H/5" ]
   run db_has "$svc5"; [ "$status" -ne 0 ]
   run db_has "$keep"; [ "$status" -eq 0 ]
+}
+
+@test "rm clears duplicate Keychain entries for the same service" {
+  make_sandbox withsec
+  local svc5
+  svc5=$(cred_svc "$H/5")
+  printf '%s\n%s\n' "$svc5" "$svc5" > "$FAKE_KEYCHAIN_DB"   # two items, one service
+  mkdir -p "$H/5"
+  run_cn rm 5 --yes
+  [ "$status" -eq 0 ]
+  run grep -cxF -- "$svc5" "$FAKE_KEYCHAIN_DB"
+  [ "$output" = 0 ]
 }
 
 @test "rm succeeds for an account that was never logged in (no Keychain entry)" {

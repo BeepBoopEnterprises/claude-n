@@ -88,7 +88,7 @@ To keep account directories somewhere other than `~/.claude-n`, set `CLAUDE_N_HO
 | `claude-n which <N>` | Print the config directory for account N. For account 1, prints a note that it uses the default Claude config (no managed directory). |
 | `claude-n --help`, `claude-n --version` | Show usage or the version. |
 
-`rm` moves `~/.claude-n/N` to `~/.claude-n/.trash-N-<timestamp>` instead of deleting it, so you can recover the account's settings and history. The backup holds **no** credentials — see below.
+`rm` moves `~/.claude-n/N` to `~/.claude-n/.trash-N-<timestamp>` instead of deleting it, so you can recover the account's settings and history. On macOS the backup holds no credentials — the token is in the Keychain, which `rm` clears separately (see below). On a system that stores the token in the config directory (for example Linux), the backup *does* still contain it, so delete the backup when you no longer want that credential on disk.
 
 ### Credentials and logging out
 

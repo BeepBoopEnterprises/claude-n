@@ -194,6 +194,16 @@ account_email() {
 # the account out -- the entry must be deleted explicitly. On systems without
 # the `security` tool (e.g. Linux, where Claude Code keeps credentials inside
 # the config dir, so they move with it) these helpers are no-ops.
+#
+# The service-name formula -- sha256 of the exact CLAUDE_CONFIG_DIR string the
+# shell hook exports (not a realpath'd/normalized form), truncated to the first
+# 8 hex, which is the length Claude Code itself uses -- was verified against a
+# live login Keychain on macOS with Claude Code 2.1.332 (2026-12-16): the names
+# it computes matched the real entries for every logged-in account. We must
+# match Claude Code's naming exactly, so the 8-hex length is fixed by that
+# contract, not a choice of ours. If a future Claude Code normalizes the path or
+# changes the scheme, the computed name simply stops matching: `rm`/`prune`
+# clear nothing and say so, never deleting a different account's entry.
 
 keychain_available() {
   command -v security >/dev/null 2>&1
@@ -212,11 +222,18 @@ cred_service_for_dir() {
   printf 'Claude Code-credentials-%s' "$(sha8 "$1")"
 }
 
-# Delete one credential entry. Returns 0 if an entry was removed, non-zero if
-# none existed or the Keychain is unavailable.
+# Delete every credential entry for a service. macOS Keychain can hold more than
+# one item under the same service name (e.g. a re-login that left a stale
+# duplicate), and `delete-generic-password` removes only one per call, so loop
+# until none remain -- otherwise "cleared" would be a lie. Returns 0 if at least
+# one entry was removed, non-zero if none existed or the Keychain is unavailable.
 keychain_forget() {
   keychain_available || return 1
-  security delete-generic-password -s "$1" >/dev/null 2>&1
+  local removed=1
+  while security delete-generic-password -s "$1" >/dev/null 2>&1; do
+    removed=0
+  done
+  return "$removed"
 }
 
 # Print every "Claude Code-credentials-<8hex>" service in the login Keychain,
@@ -410,6 +427,12 @@ cmd_prune_orphans() {
     echo "claude-n: no orphaned Keychain credentials (all match a live account under $home)"
     return 0
   fi
+  # "Orphan" is judged only against the current CLAUDE_N_HOME: a hash can't be
+  # reversed to its path, so an entry for an account under a different home can't
+  # be told apart from a truly stale one. We therefore always print the full
+  # list and the note below -- even under --yes -- so a non-interactive sweep is
+  # transparent about exactly what it deletes. Logging out a still-valid account
+  # is recoverable (`/login` again), not data loss.
   echo "claude-n: found $count orphaned Keychain credential(s) with no live account under $home:" >&2
   printf '%s' "$orphans" | sed 's/^/  /' >&2
   echo "Note: this only knows accounts under $home; an entry for a different CLAUDE_N_HOME would look orphaned too." >&2
