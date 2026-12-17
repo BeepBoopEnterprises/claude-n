@@ -202,8 +202,14 @@ account_email() {
 # it computes matched the real entries for every logged-in account. We must
 # match Claude Code's naming exactly, so the 8-hex length is fixed by that
 # contract, not a choice of ours. If a future Claude Code normalizes the path or
-# changes the scheme, the computed name simply stops matching: `rm`/`prune`
-# clear nothing and say so, never deleting a different account's entry.
+# changes the scheme, `rm` and `prune <N>` degrade safely: they target one
+# computed name, so a wrong name just deletes nothing (and they say so), never a
+# different account's entry. `prune --orphans` is the opposite -- it deletes
+# entries that do NOT match the computed live-set -- so a scheme change would
+# make live entries look orphaned. cmd_prune_orphans guards that: under --yes it
+# refuses unless at least one live account's computed credential is actually in
+# the Keychain (proof the formula still matches); otherwise the interactive
+# prompt shows the full list first.
 
 keychain_available() {
   command -v security >/dev/null 2>&1
@@ -334,8 +340,10 @@ cmd_rm() {
   done
   mv -- "$dir" "$trash"
   echo "claude-n: removed account $n; backup kept at $trash"
-  # The OAuth token lives in the Keychain, not the moved dir, so clear it too;
-  # otherwise re-creating account $n (same path, same hash) stays logged in.
+  # On macOS the OAuth token lives in the Keychain, not the moved dir, so clear
+  # it too; otherwise re-creating account $n (same path, same hash) stays logged
+  # in. (Where the token lives in the dir instead -- Linux -- it moved with the
+  # dir above and keychain_forget is a no-op, handled as case 2 below.)
   # Report the real outcome -- a silent failure here is how the account would
   # look removed but stay signed in.
   kc_rc=0
@@ -424,7 +432,7 @@ cmd_prune() {
 # Delete Keychain credentials that no longer map to a live account dir under the
 # current CLAUDE_N_HOME. $1 is 1 to skip the confirmation prompt.
 cmd_prune_orphans() {
-  local assume_yes=$1 home entry name all svc live="" orphans="" count=0 removed=0 answer kc_rc
+  local assume_yes=$1 home entry name all svc live="" orphans="" count=0 matched=0 removed=0 failed=0 answer kc_rc
   if ! keychain_available; then
     echo "claude-n prune: no macOS Keychain found; nothing to prune" >&2
     return 0
@@ -445,7 +453,9 @@ cmd_prune_orphans() {
   fi
   while IFS= read -r svc; do
     [[ -n "$svc" ]] || continue
-    if ! printf '%s\n' "$live" | grep -qxF -- "$svc"; then
+    if printf '%s\n' "$live" | grep -qxF -- "$svc"; then
+      matched=$((matched + 1))
+    else
       orphans+="$svc"$'\n'
       count=$((count + 1))
     fi
@@ -454,14 +464,17 @@ cmd_prune_orphans() {
     echo "claude-n: no orphaned Keychain credentials (all match a live account under $home)"
     return 0
   fi
-  # Guard the dangerous case: an empty live-set means every credential looks
-  # orphaned, so a wrong or unset CLAUDE_N_HOME would mass-log-out every managed
-  # account. Refuse a non-interactive (--yes) sweep then, and make the user
-  # confirm interactively (where they see the full list first) or point
-  # CLAUDE_N_HOME at the right place.
-  if [[ -z "$live" ]] && (( assume_yes )); then
-    echo "claude-n prune: refusing a --yes sweep: no live account directories under $home, so every credential would be treated as an orphan." >&2
-    echo "Set CLAUDE_N_HOME to the right location, or re-run without --yes to confirm." >&2
+  # Guard the dangerous --yes case. The sweep trusts that cred_service_for_dir
+  # reproduces Claude Code's naming; if it doesn't -- a wrong/unset CLAUDE_N_HOME,
+  # or a future Claude Code that changed the scheme -- then live accounts' real
+  # entries don't match our live-set and get deleted as "orphans". The tell is
+  # that NONE of the live accounts' computed credentials are actually present in
+  # the Keychain: if even one logged-in account matched, the formula is working.
+  # So under --yes, refuse unless at least one live credential is present; the
+  # interactive path still shows the full list and lets the user decide.
+  if (( matched == 0 )) && (( assume_yes )); then
+    echo "claude-n prune: refusing a --yes sweep: none of the accounts under $home have a matching Keychain credential, so every entry would be treated as an orphan." >&2
+    echo "This usually means a wrong CLAUDE_N_HOME (point it at the right home) or a Claude Code naming change. Re-run without --yes to review the list first." >&2
     return 1
   fi
   # "Orphan" is judged only against the current CLAUDE_N_HOME: a hash can't be
@@ -491,11 +504,14 @@ cmd_prune_orphans() {
     keychain_forget "$svc" || kc_rc=$?
     case "$kc_rc" in
       0) removed=$((removed + 1)) ;;
-      3) echo "claude-n: WARNING: could not delete $svc (login Keychain locked?)" >&2 ;;
+      3) echo "claude-n: WARNING: could not delete $svc (login Keychain locked?)" >&2; failed=$((failed + 1)) ;;
       # 1 (already gone): nothing to do
     esac
   done <<< "$orphans"
   echo "claude-n: removed $removed orphaned Keychain credential(s)"
+  # Signal partial failure so a script can tell a clean sweep from one that hit
+  # a locked/denied Keychain -- matching prune <N>, which returns 1 on an error.
+  if (( failed > 0 )); then return 1; fi
   return 0
 }
 

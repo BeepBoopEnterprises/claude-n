@@ -268,10 +268,36 @@ db_has() { grep -qxF -- "$1" "$FAKE_KEYCHAIN_DB"; }
 @test "prune --orphans refuses a --yes sweep when no live accounts exist" {
   make_sandbox withsec
   printf '%s\n' "Claude Code-credentials-0badf00d" > "$FAKE_KEYCHAIN_DB"
-  # $H has no numeric account dirs, so the live-set is empty.
+  # $H has no numeric account dirs, so no live credential can match.
   run_cn prune --orphans --yes
   [ "$status" -ne 0 ]
   [[ "$output" == *"refusing"* ]] || false
+  run db_has "Claude Code-credentials-0badf00d"; [ "$status" -eq 0 ]
+}
+
+@test "prune --orphans refuses a --yes sweep when no live account matches the Keychain" {
+  make_sandbox withsec
+  # Accounts 2 and 3 exist on disk, but the Keychain holds only an unrelated
+  # entry -- none of their computed credentials are present (wrong CLAUDE_N_HOME
+  # or a Claude Code naming change), so the live-set can't be trusted.
+  mkdir -p "$H/2" "$H/3"
+  printf '%s\n' "Claude Code-credentials-0badf00d" > "$FAKE_KEYCHAIN_DB"
+  run_cn prune --orphans --yes
+  [ "$status" -ne 0 ]
+  [[ "$output" == *"refusing"* ]] || false
+  run db_has "Claude Code-credentials-0badf00d"; [ "$status" -eq 0 ]
+}
+
+@test "prune --orphans returns non-zero and keeps the entry when a delete errors" {
+  make_sandbox withsec
+  local svc2
+  svc2=$(cred_svc "$H/2")
+  mkdir -p "$H/2"                         # account 2 is live and matches, so the guard passes
+  printf '%s\n%s\n' "$svc2" "Claude Code-credentials-0badf00d" > "$FAKE_KEYCHAIN_DB"
+  run env PATH="$SBX" HOME="$HOME" CLAUDE_N_HOME="$H" FAKE_KEYCHAIN_ERROR=36 \
+    FAKE_KEYCHAIN_DB="$FAKE_KEYCHAIN_DB" bin/claude-n prune --orphans --yes
+  [ "$status" -ne 0 ]
+  [[ "$output" == *"WARNING"* ]] || false
   run db_has "Claude Code-credentials-0badf00d"; [ "$status" -eq 0 ]
 }
 
