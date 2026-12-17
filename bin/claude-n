@@ -2,7 +2,7 @@
 # claude-n: launch Claude Code under isolated per-account config directories.
 set -euo pipefail
 
-CLAUDE_N_VERSION="0.1.0"
+CLAUDE_N_VERSION="0.2.0"
 
 usage() {
   cat <<EOF
@@ -16,7 +16,8 @@ Commands:
   uninstall    Remove the claude-n hook line from your zsh rc
   init         Print shell integration (usage: claude-n init zsh)
   ls           List configured accounts and who is logged in
-  rm           Remove an account (usage: claude-n rm <N> [--yes])
+  rm           Remove an account and clear its Keychain credential (usage: claude-n rm <N> [--yes])
+  prune        Log out one account, or sweep orphans (usage: claude-n prune <N> | --orphans [--yes])
   which        Show the config dir for an account (usage: claude-n which <N>)
 
 Options:
@@ -184,6 +185,49 @@ account_email() {
     | sed 's/.*:[[:space:]]*"\(.*\)"$/\1/' || true
 }
 
+# --- macOS Keychain credential helpers --------------------------------------
+# Claude Code stores each account's OAuth token in the login Keychain, not in
+# the config dir, under the service "Claude Code-credentials-<hash>", where
+# <hash> is the first 8 hex of sha256(CLAUDE_CONFIG_DIR). Account 1 (the default
+# config) uses the unsuffixed "Claude Code-credentials" and is never touched
+# here. Because the hash is of the dir path, moving a config dir does NOT log
+# the account out -- the entry must be deleted explicitly. On systems without
+# the `security` tool (e.g. Linux, where Claude Code keeps credentials inside
+# the config dir, so they move with it) these helpers are no-ops.
+
+keychain_available() {
+  command -v security >/dev/null 2>&1
+}
+
+# First 8 hex of sha256 of "$1", using whichever hasher is present.
+sha8() {
+  if command -v shasum >/dev/null 2>&1; then
+    printf '%s' "$1" | shasum -a 256 | cut -c1-8
+  else
+    printf '%s' "$1" | sha256sum | cut -c1-8
+  fi
+}
+
+cred_service_for_dir() {
+  printf 'Claude Code-credentials-%s' "$(sha8 "$1")"
+}
+
+# Delete one credential entry. Returns 0 if an entry was removed, non-zero if
+# none existed or the Keychain is unavailable.
+keychain_forget() {
+  keychain_available || return 1
+  security delete-generic-password -s "$1" >/dev/null 2>&1
+}
+
+# Print every "Claude Code-credentials-<8hex>" service in the login Keychain,
+# one per line. Never prints the unsuffixed default (account 1) entry.
+keychain_list_credentials() {
+  keychain_available || return 0
+  security dump-keychain 2>/dev/null \
+    | grep -oE 'Claude Code-credentials-[0-9a-f]{8}' \
+    | sort -u || true
+}
+
 cmd_ls() {
   local home entry name email found=0
   home=$(account_home)
@@ -261,6 +305,132 @@ cmd_rm() {
   done
   mv -- "$dir" "$trash"
   echo "claude-n: removed account $n; backup kept at $trash"
+  # The OAuth token lives in the Keychain, not the moved dir, so clear it too;
+  # otherwise re-creating account $n (same path, same hash) stays logged in.
+  if keychain_forget "$(cred_service_for_dir "$dir")"; then
+    echo "claude-n: cleared the Keychain credential for account $n"
+  fi
+}
+
+cmd_prune() {
+  local assume_yes=0 orphans=0 arg raw="" n home dir svc answer
+  for arg in "$@"; do
+    case "$arg" in
+      -y|--yes) assume_yes=1 ;;
+      --orphans) orphans=1 ;;
+      -*)
+        echo "claude-n prune: unknown option: $arg" >&2
+        return 2
+        ;;
+      *)
+        if [[ -n "$raw" ]]; then
+          echo "usage: claude-n prune <N> [--yes] | claude-n prune --orphans [--yes]" >&2
+          return 2
+        fi
+        raw=$arg
+        ;;
+    esac
+  done
+
+  if (( orphans )); then
+    if [[ -n "$raw" ]]; then
+      echo "usage: claude-n prune --orphans [--yes]  (do not pass an account number)" >&2
+      return 2
+    fi
+    cmd_prune_orphans "$assume_yes"
+    return $?
+  fi
+
+  if [[ -z "$raw" ]]; then
+    echo "usage: claude-n prune <N> [--yes] | claude-n prune --orphans [--yes]" >&2
+    return 2
+  fi
+  n=$(normalize_account prune "$raw") || return $?
+  if (( n < 2 )); then
+    echo "claude-n prune: refusing to prune account 1 (the default Claude credential)" >&2
+    return 1
+  fi
+  if ! keychain_available; then
+    echo "claude-n prune: no macOS Keychain found; nothing to prune (credentials are kept in the config dir on this system)" >&2
+    return 0
+  fi
+  home=$(account_home)
+  dir="$home/$n"
+  svc=$(cred_service_for_dir "$dir")
+  if (( assume_yes == 0 )); then
+    printf "Log out account %s by deleting its Keychain credential? The account dir %s is kept. [y/N] " "$n" "$dir" >&2
+    answer=""
+    read -r answer || true
+    case "$answer" in
+      y|Y|yes|YES|Yes) ;;
+      *)
+        echo "claude-n prune: aborted" >&2
+        return 1
+        ;;
+    esac
+  fi
+  if keychain_forget "$svc"; then
+    echo "claude-n: logged out account $n (cleared its Keychain credential)"
+  else
+    echo "claude-n: account $n had no Keychain credential; nothing to do"
+  fi
+  return 0
+}
+
+# Delete Keychain credentials that no longer map to a live account dir under the
+# current CLAUDE_N_HOME. $1 is 1 to skip the confirmation prompt.
+cmd_prune_orphans() {
+  local assume_yes=$1 home entry name all svc live="" orphans="" count=0 removed=0 answer
+  if ! keychain_available; then
+    echo "claude-n prune: no macOS Keychain found; nothing to prune" >&2
+    return 0
+  fi
+  home=$(account_home)
+  if [[ -d "$home" ]]; then
+    for entry in "$home"/*/; do
+      [[ -d "$entry" ]] || continue
+      name=$(basename "$entry")
+      [[ "$name" =~ ^[0-9]+$ ]] || continue
+      live+="$(cred_service_for_dir "$home/$name")"$'\n'
+    done
+  fi
+  all=$(keychain_list_credentials)
+  if [[ -z "$all" ]]; then
+    echo "claude-n: no claude-n Keychain credentials found"
+    return 0
+  fi
+  while IFS= read -r svc; do
+    [[ -n "$svc" ]] || continue
+    if ! printf '%s\n' "$live" | grep -qxF -- "$svc"; then
+      orphans+="$svc"$'\n'
+      count=$((count + 1))
+    fi
+  done <<< "$all"
+  if (( count == 0 )); then
+    echo "claude-n: no orphaned Keychain credentials (all match a live account under $home)"
+    return 0
+  fi
+  echo "claude-n: found $count orphaned Keychain credential(s) with no live account under $home:" >&2
+  printf '%s' "$orphans" | sed 's/^/  /' >&2
+  echo "Note: this only knows accounts under $home; an entry for a different CLAUDE_N_HOME would look orphaned too." >&2
+  if (( assume_yes == 0 )); then
+    printf "Delete these %s credential(s)? [y/N] " "$count" >&2
+    answer=""
+    read -r answer || true
+    case "$answer" in
+      y|Y|yes|YES|Yes) ;;
+      *)
+        echo "claude-n prune: aborted" >&2
+        return 1
+        ;;
+    esac
+  fi
+  while IFS= read -r svc; do
+    [[ -n "$svc" ]] || continue
+    if keychain_forget "$svc"; then removed=$((removed + 1)); fi
+  done <<< "$orphans"
+  echo "claude-n: removed $removed orphaned Keychain credential(s)"
+  return 0
 }
 
 main() {
@@ -292,6 +462,10 @@ main() {
     rm)
       shift
       cmd_rm "$@"
+      ;;
+    prune)
+      shift
+      cmd_prune "$@"
       ;;
     which)
       shift

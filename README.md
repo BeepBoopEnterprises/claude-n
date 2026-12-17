@@ -82,11 +82,21 @@ To keep account directories somewhere other than `~/.claude-n`, set `CLAUDE_N_HO
 | `claude-n uninstall` | Remove the hook line from your zsh rc. |
 | `claude-n init zsh` | Print the zsh integration. The rc line evaluates this output. |
 | `claude-n ls` | List accounts under `~/.claude-n` with the email each is logged in as, or `not logged in`. |
-| `claude-n rm <N> [--yes]` | Remove account N. Asks for confirmation unless you pass `--yes`. Refuses account 1. |
+| `claude-n rm <N> [--yes]` | Remove account N and clear its stored login. Asks for confirmation unless you pass `--yes`. Refuses account 1. |
+| `claude-n prune <N> [--yes]` | Log account N out — delete its stored login but keep its config directory. Refuses account 1. |
+| `claude-n prune --orphans [--yes]` | Delete stored logins that no longer match any account directory. |
 | `claude-n which <N>` | Print the config directory for account N. For account 1, prints a note that it uses the default Claude config (no managed directory). |
 | `claude-n --help`, `claude-n --version` | Show usage or the version. |
 
-`rm` moves `~/.claude-n/N` to `~/.claude-n/.trash-N-<timestamp>` instead of deleting it. That backup still holds the account's OAuth credentials, so delete it yourself when you no longer want them on disk.
+`rm` moves `~/.claude-n/N` to `~/.claude-n/.trash-N-<timestamp>` instead of deleting it, so you can recover the account's settings and history. The backup holds **no** credentials — see below.
+
+### Credentials and logging out
+
+On macOS, Claude Code does not keep the account's OAuth token in the config directory. It stores it in the login **Keychain**, under a service name derived from the config directory's path (`Claude Code-credentials-<hash>`). Moving or deleting the config directory therefore does **not** log the account out: because the name comes from the path, re-creating account N reuses the same path, finds the same Keychain entry, and stays logged in.
+
+So `claude-n rm` also deletes that Keychain entry, and `claude-n prune <N>` deletes it without removing the directory (a plain "log this account out"). Over time, removed or renamed accounts can leave Keychain entries behind; `claude-n prune --orphans` finds and deletes the ones that no longer map to a live account directory.
+
+`prune --orphans` only knows the accounts under your current `CLAUDE_N_HOME`, so if you keep accounts under more than one home, an entry from the other one looks orphaned — it lists every entry and asks before deleting. On systems without the macOS Keychain (for example Linux, where Claude Code keeps the token inside the config directory and it moves with the directory), these credential steps are no-ops.
 
 ## Uninstall
 
