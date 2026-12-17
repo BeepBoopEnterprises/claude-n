@@ -17,7 +17,7 @@ Commands:
   init         Print shell integration (usage: claude-n init zsh)
   ls           List configured accounts and who is logged in
   rm           Remove an account and clear its Keychain credential (usage: claude-n rm <N> [--yes])
-  prune        Log out one account, or sweep orphans (usage: claude-n prune <N> | --orphans [--yes])
+  prune        Log out one account, or sweep orphans (usage: claude-n prune <N> [--yes] | claude-n prune --orphans [--yes])
   which        Show the config dir for an account (usage: claude-n which <N>)
 
 Options:
@@ -203,10 +203,11 @@ account_email() {
 # match Claude Code's naming exactly, so the 8-hex length is fixed by that
 # contract, not a choice of ours. If a future Claude Code normalizes the path or
 # changes the scheme, `rm` and `prune <N>` degrade safely: they target one
-# computed name, so a wrong name just deletes nothing (and they say so), never a
-# different account's entry. `prune --orphans` is the opposite -- it deletes
-# entries that do NOT match the computed live-set -- so a scheme change would
-# make live entries look orphaned. cmd_prune_orphans guards that: under --yes it
+# computed name, so a wrong name just deletes nothing (reported as "no
+# credential found"), never a different account's entry. `prune --orphans` is
+# the opposite -- it deletes entries that do NOT match the computed live-set --
+# so a scheme change would make live entries look orphaned. cmd_prune_orphans
+# guards that: under --yes it
 # refuses unless at least one live account's computed credential is actually in
 # the Keychain (proof the formula still matches); otherwise the interactive
 # prompt shows the full list first.
@@ -351,7 +352,14 @@ cmd_rm() {
   case "$kc_rc" in
     0) echo "claude-n: cleared the Keychain credential for account $n" ;;
     1) echo "claude-n: no Keychain credential was stored for account $n" ;;
-    3) echo "claude-n: WARNING: could not clear account $n's Keychain credential (is the login Keychain locked?); it may still be signed in" >&2 ;;
+    3)
+      # The dir was removed, but the token may remain, so return non-zero like
+      # prune does: a failed logout is a failed removal, and a script should be
+      # able to tell. (Re-running rm won't help -- unlock the Keychain, or run
+      # `claude-n prune $n`.)
+      echo "claude-n: WARNING: could not clear account $n's Keychain credential (is the login Keychain locked?); it may still be signed in -- unlock it and run 'claude-n prune $n'" >&2
+      return 1
+      ;;
     # 2: no Keychain on this system -- the token, if any, moved with the dir above
   esac
 }
@@ -474,7 +482,7 @@ cmd_prune_orphans() {
   # interactive path still shows the full list and lets the user decide.
   if (( matched == 0 )) && (( assume_yes )); then
     echo "claude-n prune: refusing a --yes sweep: none of the accounts under $home have a matching Keychain credential, so every entry would be treated as an orphan." >&2
-    echo "This usually means a wrong CLAUDE_N_HOME (point it at the right home) or a Claude Code naming change. Re-run without --yes to review the list first." >&2
+    echo "That can mean a wrong CLAUDE_N_HOME, a Claude Code naming change, or simply that those accounts are all logged out. Point CLAUDE_N_HOME at the right home, or re-run without --yes to review the list first." >&2
     return 1
   fi
   # "Orphan" is judged only against the current CLAUDE_N_HOME: a hash can't be

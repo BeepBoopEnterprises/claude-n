@@ -141,8 +141,8 @@ db_has() { grep -qxF -- "$1" "$FAKE_KEYCHAIN_DB"; }
   mkdir -p "$H/5"
   run env PATH="$SBX" HOME="$HOME" CLAUDE_N_HOME="$H" FAKE_KEYCHAIN_ERROR=36 \
     FAKE_KEYCHAIN_DB="$FAKE_KEYCHAIN_DB" bin/claude-n rm 5 --yes
-  [ "$status" -eq 0 ]           # the dir is still removed
-  [ ! -d "$H/5" ]
+  [ "$status" -ne 0 ]           # a failed logout is a failed removal
+  [ ! -d "$H/5" ]              # ...but the dir is still removed
   [[ "$output" == *"WARNING"* ]] || false
   [[ "$output" != *"cleared the Keychain credential"* ]] || false
   run db_has "$svc5"; [ "$status" -eq 0 ]   # token still present
