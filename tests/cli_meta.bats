@@ -10,7 +10,7 @@
 @test "--help prints usage and lists subcommands" {
   run bin/claude-n --help
   [ "$status" -eq 0 ]
-  for sub in install uninstall init ls rm which; do
+  for sub in install uninstall init ls rm prune which; do
     [[ "$output" =~ (^|$'\n')[[:space:]]+"$sub"[[:space:]] ]] || false
   done
 }

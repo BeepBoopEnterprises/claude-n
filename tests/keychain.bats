@@ -55,6 +55,8 @@ db="${FAKE_KEYCHAIN_DB:?FAKE_KEYCHAIN_DB unset}"
 sub="${1:-}"; shift 2>/dev/null || true
 case "$sub" in
   delete-generic-password)
+    # Simulate a locked/ACL-denied Keychain: a non-44 error, nothing deleted.
+    if [ -n "${FAKE_KEYCHAIN_ERROR:-}" ]; then exit "$FAKE_KEYCHAIN_ERROR"; fi
     svc=""
     while [ "$#" -gt 0 ]; do
       if [ "$1" = -s ]; then svc="${2:-}"; shift 2 2>/dev/null || break; else shift; fi
@@ -70,8 +72,14 @@ case "$sub" in
     mv -f "$db.tmp" "$db"
     [ "$removed" = 1 ] && exit 0 || exit 44 ;;
   dump-keychain)
+    # Mirror real `security dump-keychain`, which prints a service twice per
+    # item (once as the 0x00000007 attribute, once as "svce"); the code's
+    # grep -oE + sort -u must collapse that back to one. This two-line shape
+    # was captured from a live macOS login Keychain.
     while IFS= read -r line; do
-      [ -n "$line" ] && printf '    "svce"<blob>="%s"\n' "$line"
+      [ -n "$line" ] || continue
+      printf '    0x00000007 <blob>="%s"\n' "$line"
+      printf '    "svce"<blob>="%s"\n' "$line"
     done < "$db"
     exit 0 ;;
   *) exit 0 ;;
@@ -121,6 +129,52 @@ db_has() { grep -qxF -- "$1" "$FAKE_KEYCHAIN_DB"; }
   run_cn rm 6 --yes
   [ "$status" -eq 0 ]
   [ ! -d "$H/6" ]
+  [[ "$output" == *"no Keychain credential was stored"* ]] || false
+}
+
+@test "rm warns and does not claim it cleared when the Keychain errors (locked)" {
+  make_sandbox withsec
+  export FAKE_KEYCHAIN_ERROR=36
+  local svc5
+  svc5=$(cred_svc "$H/5")
+  printf '%s\n' "$svc5" > "$FAKE_KEYCHAIN_DB"
+  mkdir -p "$H/5"
+  run env PATH="$SBX" HOME="$HOME" CLAUDE_N_HOME="$H" FAKE_KEYCHAIN_ERROR=36 \
+    FAKE_KEYCHAIN_DB="$FAKE_KEYCHAIN_DB" bin/claude-n rm 5 --yes
+  [ "$status" -eq 0 ]           # the dir is still removed
+  [ ! -d "$H/5" ]
+  [[ "$output" == *"WARNING"* ]] || false
+  [[ "$output" != *"cleared the Keychain credential"* ]] || false
+  run db_has "$svc5"; [ "$status" -eq 0 ]   # token still present
+}
+
+@test "prune <N> reports an error (not a logout) when the Keychain is locked" {
+  make_sandbox withsec
+  local svc2
+  svc2=$(cred_svc "$H/2")
+  printf '%s\n' "$svc2" > "$FAKE_KEYCHAIN_DB"
+  mkdir -p "$H/2"
+  run env PATH="$SBX" HOME="$HOME" CLAUDE_N_HOME="$H" FAKE_KEYCHAIN_ERROR=36 \
+    FAKE_KEYCHAIN_DB="$FAKE_KEYCHAIN_DB" bin/claude-n prune 2 --yes
+  [ "$status" -ne 0 ]
+  [[ "$output" == *"could not access"* ]] || false
+  [[ "$output" != *"logged out"* ]] || false
+  run db_has "$svc2"; [ "$status" -eq 0 ]
+}
+
+@test "cred_service_for_dir matches a golden service name (production formula)" {
+  # Golden vector: config dir /opt/claude-n/2 hashes to this exact service.
+  # Driven through prune (the real cred_service_for_dir), with the expected
+  # name hardcoded -- so a change to the sha8/service formula is caught even
+  # though the cred_svc test helper mirrors that formula. The formula itself was
+  # separately verified against a live macOS login Keychain (Claude Code 2.1.332).
+  make_sandbox withsec
+  printf '%s\n' "Claude Code-credentials-0da775d2" > "$FAKE_KEYCHAIN_DB"
+  run env PATH="$SBX" HOME="$HOME" CLAUDE_N_HOME="/opt/claude-n" \
+    FAKE_KEYCHAIN_DB="$FAKE_KEYCHAIN_DB" bin/claude-n prune 2 --yes
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"logged out account 2"* ]] || false
+  run db_has "Claude Code-credentials-0da775d2"; [ "$status" -ne 0 ]
 }
 
 @test "rm still removes the account dir when no Keychain tool is present" {
@@ -209,6 +263,16 @@ db_has() { grep -qxF -- "$1" "$FAKE_KEYCHAIN_DB"; }
   run db_has "$svc3";    [ "$status" -eq 0 ]
   run db_has "$default"; [ "$status" -eq 0 ]
   run db_has "$orphan";  [ "$status" -ne 0 ]
+}
+
+@test "prune --orphans refuses a --yes sweep when no live accounts exist" {
+  make_sandbox withsec
+  printf '%s\n' "Claude Code-credentials-0badf00d" > "$FAKE_KEYCHAIN_DB"
+  # $H has no numeric account dirs, so the live-set is empty.
+  run_cn prune --orphans --yes
+  [ "$status" -ne 0 ]
+  [[ "$output" == *"refusing"* ]] || false
+  run db_has "Claude Code-credentials-0badf00d"; [ "$status" -eq 0 ]
 }
 
 @test "prune --orphans reports success and changes nothing when there are none" {

@@ -225,13 +225,25 @@ cred_service_for_dir() {
 # Delete every credential entry for a service. macOS Keychain can hold more than
 # one item under the same service name (e.g. a re-login that left a stale
 # duplicate), and `delete-generic-password` removes only one per call, so loop
-# until none remain -- otherwise "cleared" would be a lie. Returns 0 if at least
-# one entry was removed, non-zero if none existed or the Keychain is unavailable.
+# until none remain -- otherwise "cleared" would be a lie. Exit status lets the
+# caller tell the three outcomes apart instead of calling them all "removed":
+#   0  at least one entry was deleted
+#   1  no entry existed (a clean "item not found", exit 44 from `security`)
+#   2  no Keychain on this system (no `security` tool)
+#   3  the Keychain could not be read/written -- e.g. locked or ACL-denied; the
+#      credential may still be there, so the caller must warn rather than claim
+#      a logout
 keychain_forget() {
-  keychain_available || return 1
-  local removed=1
-  while security delete-generic-password -s "$1" >/dev/null 2>&1; do
-    removed=0
+  keychain_available || return 2
+  local removed=1 rc
+  while true; do
+    # Capture security's own exit (not an `if`'s status, which is 0 on a false
+    # branch) while staying errexit-safe via the `|| rc=$?` guard.
+    rc=0
+    security delete-generic-password -s "$1" >/dev/null 2>&1 || rc=$?
+    if [[ "$rc" -eq 0 ]]; then removed=0; continue; fi   # deleted one
+    if [[ "$rc" -eq 44 ]]; then break; fi                # errSecItemNotFound
+    return 3                                             # locked/denied/other
   done
   return "$removed"
 }
@@ -270,7 +282,7 @@ cmd_ls() {
 }
 
 cmd_rm() {
-  local assume_yes=0 arg raw="" n home dir stamp trash answer
+  local assume_yes=0 arg raw="" n home dir stamp trash answer kc_rc
   for arg in "$@"; do
     case "$arg" in
       -y|--yes) assume_yes=1 ;;
@@ -324,13 +336,20 @@ cmd_rm() {
   echo "claude-n: removed account $n; backup kept at $trash"
   # The OAuth token lives in the Keychain, not the moved dir, so clear it too;
   # otherwise re-creating account $n (same path, same hash) stays logged in.
-  if keychain_forget "$(cred_service_for_dir "$dir")"; then
-    echo "claude-n: cleared the Keychain credential for account $n"
-  fi
+  # Report the real outcome -- a silent failure here is how the account would
+  # look removed but stay signed in.
+  kc_rc=0
+  keychain_forget "$(cred_service_for_dir "$dir")" || kc_rc=$?
+  case "$kc_rc" in
+    0) echo "claude-n: cleared the Keychain credential for account $n" ;;
+    1) echo "claude-n: no Keychain credential was stored for account $n" ;;
+    3) echo "claude-n: WARNING: could not clear account $n's Keychain credential (is the login Keychain locked?); it may still be signed in" >&2 ;;
+    # 2: no Keychain on this system -- the token, if any, moved with the dir above
+  esac
 }
 
 cmd_prune() {
-  local assume_yes=0 orphans=0 arg raw="" n home dir svc answer
+  local assume_yes=0 orphans=0 arg raw="" n home dir svc answer kc_rc
   for arg in "$@"; do
     case "$arg" in
       -y|--yes) assume_yes=1 ;;
@@ -372,6 +391,9 @@ cmd_prune() {
     return 0
   fi
   home=$(account_home)
+  # The dir need not still exist: prune works off the config-dir *path* (that is
+  # what the Keychain service name is hashed from), so you can log out an account
+  # whose directory was already removed.
   dir="$home/$n"
   svc=$(cred_service_for_dir "$dir")
   if (( assume_yes == 0 )); then
@@ -386,18 +408,23 @@ cmd_prune() {
         ;;
     esac
   fi
-  if keychain_forget "$svc"; then
-    echo "claude-n: logged out account $n (cleared its Keychain credential)"
-  else
-    echo "claude-n: account $n had no Keychain credential; nothing to do"
-  fi
+  kc_rc=0
+  keychain_forget "$svc" || kc_rc=$?
+  case "$kc_rc" in
+    0) echo "claude-n: logged out account $n (cleared its Keychain credential)" ;;
+    1) echo "claude-n: account $n had no Keychain credential; nothing to do" ;;
+    3)
+      echo "claude-n prune: could not access the login Keychain for account $n (is it locked?); it may still be signed in" >&2
+      return 1
+      ;;
+  esac
   return 0
 }
 
 # Delete Keychain credentials that no longer map to a live account dir under the
 # current CLAUDE_N_HOME. $1 is 1 to skip the confirmation prompt.
 cmd_prune_orphans() {
-  local assume_yes=$1 home entry name all svc live="" orphans="" count=0 removed=0 answer
+  local assume_yes=$1 home entry name all svc live="" orphans="" count=0 removed=0 answer kc_rc
   if ! keychain_available; then
     echo "claude-n prune: no macOS Keychain found; nothing to prune" >&2
     return 0
@@ -427,6 +454,16 @@ cmd_prune_orphans() {
     echo "claude-n: no orphaned Keychain credentials (all match a live account under $home)"
     return 0
   fi
+  # Guard the dangerous case: an empty live-set means every credential looks
+  # orphaned, so a wrong or unset CLAUDE_N_HOME would mass-log-out every managed
+  # account. Refuse a non-interactive (--yes) sweep then, and make the user
+  # confirm interactively (where they see the full list first) or point
+  # CLAUDE_N_HOME at the right place.
+  if [[ -z "$live" ]] && (( assume_yes )); then
+    echo "claude-n prune: refusing a --yes sweep: no live account directories under $home, so every credential would be treated as an orphan." >&2
+    echo "Set CLAUDE_N_HOME to the right location, or re-run without --yes to confirm." >&2
+    return 1
+  fi
   # "Orphan" is judged only against the current CLAUDE_N_HOME: a hash can't be
   # reversed to its path, so an entry for an account under a different home can't
   # be told apart from a truly stale one. We therefore always print the full
@@ -450,7 +487,13 @@ cmd_prune_orphans() {
   fi
   while IFS= read -r svc; do
     [[ -n "$svc" ]] || continue
-    if keychain_forget "$svc"; then removed=$((removed + 1)); fi
+    kc_rc=0
+    keychain_forget "$svc" || kc_rc=$?
+    case "$kc_rc" in
+      0) removed=$((removed + 1)) ;;
+      3) echo "claude-n: WARNING: could not delete $svc (login Keychain locked?)" >&2 ;;
+      # 1 (already gone): nothing to do
+    esac
   done <<< "$orphans"
   echo "claude-n: removed $removed orphaned Keychain credential(s)"
   return 0
