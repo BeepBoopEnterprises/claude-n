@@ -2,7 +2,7 @@
 # claude-n: launch Claude Code under isolated per-account config directories.
 set -euo pipefail
 
-CLAUDE_N_VERSION="0.1.0"
+CLAUDE_N_VERSION="0.2.0"
 
 usage() {
   cat <<EOF
@@ -16,7 +16,8 @@ Commands:
   uninstall    Remove the claude-n hook line from your zsh rc
   init         Print shell integration (usage: claude-n init zsh)
   ls           List configured accounts and who is logged in
-  rm           Remove an account (usage: claude-n rm <N> [--yes])
+  rm           Remove an account and clear its Keychain credential (usage: claude-n rm <N> [--yes])
+  prune        Log an account out without removing it (usage: claude-n prune <N> [--yes])
   which        Show the config dir for an account (usage: claude-n which <N>)
 
 Options:
@@ -184,6 +185,70 @@ account_email() {
     | sed 's/.*:[[:space:]]*"\(.*\)"$/\1/' || true
 }
 
+# --- macOS Keychain credential helpers --------------------------------------
+# Claude Code stores each account's OAuth token in the login Keychain, not in
+# the config dir, under the service "Claude Code-credentials-<hash>", where
+# <hash> is the first 8 hex of sha256(CLAUDE_CONFIG_DIR). Account 1 (the default
+# config) uses the unsuffixed "Claude Code-credentials" and is never touched
+# here. Because the hash is of the dir path, moving a config dir does NOT log
+# the account out -- the entry must be deleted explicitly. On systems without
+# the `security` tool (e.g. Linux, where Claude Code keeps credentials inside
+# the config dir, so they move with it) these helpers are no-ops.
+#
+# The service-name formula -- sha256 of the exact CLAUDE_CONFIG_DIR string the
+# shell hook exports (not a realpath'd/normalized form), truncated to the first
+# 8 hex, which is the length Claude Code itself uses -- was verified against a
+# live login Keychain on macOS with Claude Code 2.1.332 (2026-12-16): the names
+# it computes matched the real entries for every logged-in account. We must
+# match Claude Code's naming exactly, so the 8-hex length is fixed by that
+# contract, not a choice of ours. If a future Claude Code normalizes the path or
+# changes the scheme, `rm` and `prune <N>` degrade safely: they target one
+# computed name, so a wrong name just deletes nothing (reported as "no Keychain
+# credential was stored"), never a different account's entry.
+
+keychain_available() {
+  command -v security >/dev/null 2>&1
+}
+
+# First 8 hex of sha256 of "$1", using whichever hasher is present.
+sha8() {
+  if command -v shasum >/dev/null 2>&1; then
+    printf '%s' "$1" | shasum -a 256 | cut -c1-8
+  else
+    printf '%s' "$1" | sha256sum | cut -c1-8
+  fi
+}
+
+cred_service_for_dir() {
+  printf 'Claude Code-credentials-%s' "$(sha8 "$1")"
+}
+
+# Delete every credential entry for a service. macOS Keychain can hold more than
+# one item under the same service name (e.g. a re-login that left a stale
+# duplicate), and `delete-generic-password` removes only one per call, so loop
+# until none remain -- otherwise "cleared" would be a lie. Exit status lets the
+# caller tell the three outcomes apart instead of calling them all "removed":
+#   0  at least one entry was deleted
+#   1  no entry existed (a clean "item not found", exit 44 from `security`)
+#   2  no Keychain on this system (no `security` tool)
+#   3  the Keychain could not be read/written -- e.g. locked or ACL-denied; the
+#      credential may still be there, so the caller must warn rather than claim
+#      a logout
+keychain_forget() {
+  keychain_available || return 2
+  local removed=1 rc
+  while true; do
+    # Capture security's own exit (not an `if`'s status, which is 0 on a false
+    # branch) while staying errexit-safe via the `|| rc=$?` guard.
+    rc=0
+    security delete-generic-password -s "$1" >/dev/null 2>&1 || rc=$?
+    if [[ "$rc" -eq 0 ]]; then removed=0; continue; fi   # deleted one
+    if [[ "$rc" -eq 44 ]]; then break; fi                # errSecItemNotFound
+    return 3                                             # locked/denied/other
+  done
+  return "$removed"
+}
+
 cmd_ls() {
   local home entry name email found=0
   home=$(account_home)
@@ -209,7 +274,7 @@ cmd_ls() {
 }
 
 cmd_rm() {
-  local assume_yes=0 arg raw="" n home dir stamp trash answer
+  local assume_yes=0 arg raw="" n home dir stamp trash answer kc_rc
   for arg in "$@"; do
     case "$arg" in
       -y|--yes) assume_yes=1 ;;
@@ -261,6 +326,89 @@ cmd_rm() {
   done
   mv -- "$dir" "$trash"
   echo "claude-n: removed account $n; backup kept at $trash"
+  # On macOS the OAuth token lives in the Keychain, not the moved dir, so clear
+  # it too; otherwise re-creating account $n (same path, same hash) stays logged
+  # in. (Where the token lives in the dir instead -- Linux -- it moved with the
+  # dir above and keychain_forget is a no-op, handled as case 2 below.)
+  # Report the real outcome -- a silent failure here is how the account would
+  # look removed but stay signed in.
+  kc_rc=0
+  keychain_forget "$(cred_service_for_dir "$dir")" || kc_rc=$?
+  case "$kc_rc" in
+    0) echo "claude-n: cleared the Keychain credential for account $n" ;;
+    1) echo "claude-n: no Keychain credential was stored for account $n" ;;
+    3)
+      # The dir was removed, but the token may remain, so return non-zero like
+      # prune does: a failed logout is a failed removal, and a script should be
+      # able to tell. (Re-running rm won't help -- unlock the Keychain, or run
+      # `claude-n prune $n`.)
+      echo "claude-n: WARNING: could not clear account $n's Keychain credential (is the login Keychain locked?); it may still be signed in -- unlock it and run 'claude-n prune $n'" >&2
+      return 1
+      ;;
+    # 2: no Keychain on this system -- the token, if any, moved with the dir above
+  esac
+}
+
+cmd_prune() {
+  local assume_yes=0 arg raw="" n home dir svc answer kc_rc
+  for arg in "$@"; do
+    case "$arg" in
+      -y|--yes) assume_yes=1 ;;
+      -*)
+        echo "claude-n prune: unknown option: $arg" >&2
+        return 2
+        ;;
+      *)
+        if [[ -n "$raw" ]]; then
+          echo "usage: claude-n prune <N> [--yes]" >&2
+          return 2
+        fi
+        raw=$arg
+        ;;
+    esac
+  done
+  if [[ -z "$raw" ]]; then
+    echo "usage: claude-n prune <N> [--yes]" >&2
+    return 2
+  fi
+  n=$(normalize_account prune "$raw") || return $?
+  if (( n < 2 )); then
+    echo "claude-n prune: refusing to prune account 1 (the default Claude credential)" >&2
+    return 1
+  fi
+  if ! keychain_available; then
+    echo "claude-n prune: no macOS Keychain found; nothing to prune (credentials are kept in the config dir on this system)" >&2
+    return 0
+  fi
+  home=$(account_home)
+  # The dir need not still exist: prune works off the config-dir *path* (that is
+  # what the Keychain service name is hashed from), so you can log out an account
+  # whose directory was already removed.
+  dir="$home/$n"
+  svc=$(cred_service_for_dir "$dir")
+  if (( assume_yes == 0 )); then
+    printf "Log out account %s by deleting its Keychain credential? The account dir %s is kept. [y/N] " "$n" "$dir" >&2
+    answer=""
+    read -r answer || true
+    case "$answer" in
+      y|Y|yes|YES|Yes) ;;
+      *)
+        echo "claude-n prune: aborted" >&2
+        return 1
+        ;;
+    esac
+  fi
+  kc_rc=0
+  keychain_forget "$svc" || kc_rc=$?
+  case "$kc_rc" in
+    0) echo "claude-n: logged out account $n (cleared its Keychain credential)" ;;
+    1) echo "claude-n: account $n had no Keychain credential; nothing to do" ;;
+    3)
+      echo "claude-n prune: could not access the login Keychain for account $n (is it locked?); it may still be signed in" >&2
+      return 1
+      ;;
+  esac
+  return 0
 }
 
 main() {
@@ -292,6 +440,10 @@ main() {
     rm)
       shift
       cmd_rm "$@"
+      ;;
+    prune)
+      shift
+      cmd_prune "$@"
       ;;
     which)
       shift
