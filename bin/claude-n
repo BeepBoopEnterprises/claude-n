@@ -17,7 +17,7 @@ Commands:
   init         Print shell integration (usage: claude-n init zsh)
   ls           List configured accounts and who is logged in
   rm           Remove an account and clear its Keychain credential (usage: claude-n rm <N> [--yes])
-  prune        Log out one account, or sweep orphans (usage: claude-n prune <N> [--yes] | claude-n prune --orphans [--yes])
+  prune        Log an account out without removing it (usage: claude-n prune <N> [--yes])
   which        Show the config dir for an account (usage: claude-n which <N>)
 
 Options:
@@ -203,14 +203,8 @@ account_email() {
 # match Claude Code's naming exactly, so the 8-hex length is fixed by that
 # contract, not a choice of ours. If a future Claude Code normalizes the path or
 # changes the scheme, `rm` and `prune <N>` degrade safely: they target one
-# computed name, so a wrong name just deletes nothing (reported as "no
-# credential found"), never a different account's entry. `prune --orphans` is
-# the opposite -- it deletes entries that do NOT match the computed live-set --
-# so a scheme change would make live entries look orphaned. cmd_prune_orphans
-# guards that: under --yes it
-# refuses unless at least one live account's computed credential is actually in
-# the Keychain (proof the formula still matches); otherwise the interactive
-# prompt shows the full list first.
+# computed name, so a wrong name just deletes nothing (reported as "no Keychain
+# credential was stored"), never a different account's entry.
 
 keychain_available() {
   command -v security >/dev/null 2>&1
@@ -253,15 +247,6 @@ keychain_forget() {
     return 3                                             # locked/denied/other
   done
   return "$removed"
-}
-
-# Print every "Claude Code-credentials-<8hex>" service in the login Keychain,
-# one per line. Never prints the unsuffixed default (account 1) entry.
-keychain_list_credentials() {
-  keychain_available || return 0
-  security dump-keychain 2>/dev/null \
-    | grep -oE 'Claude Code-credentials-[0-9a-f]{8}' \
-    | sort -u || true
 }
 
 cmd_ls() {
@@ -365,36 +350,25 @@ cmd_rm() {
 }
 
 cmd_prune() {
-  local assume_yes=0 orphans=0 arg raw="" n home dir svc answer kc_rc
+  local assume_yes=0 arg raw="" n home dir svc answer kc_rc
   for arg in "$@"; do
     case "$arg" in
       -y|--yes) assume_yes=1 ;;
-      --orphans) orphans=1 ;;
       -*)
         echo "claude-n prune: unknown option: $arg" >&2
         return 2
         ;;
       *)
         if [[ -n "$raw" ]]; then
-          echo "usage: claude-n prune <N> [--yes] | claude-n prune --orphans [--yes]" >&2
+          echo "usage: claude-n prune <N> [--yes]" >&2
           return 2
         fi
         raw=$arg
         ;;
     esac
   done
-
-  if (( orphans )); then
-    if [[ -n "$raw" ]]; then
-      echo "usage: claude-n prune --orphans [--yes]  (do not pass an account number)" >&2
-      return 2
-    fi
-    cmd_prune_orphans "$assume_yes"
-    return $?
-  fi
-
   if [[ -z "$raw" ]]; then
-    echo "usage: claude-n prune <N> [--yes] | claude-n prune --orphans [--yes]" >&2
+    echo "usage: claude-n prune <N> [--yes]" >&2
     return 2
   fi
   n=$(normalize_account prune "$raw") || return $?
@@ -434,92 +408,6 @@ cmd_prune() {
       return 1
       ;;
   esac
-  return 0
-}
-
-# Delete Keychain credentials that no longer map to a live account dir under the
-# current CLAUDE_N_HOME. $1 is 1 to skip the confirmation prompt.
-cmd_prune_orphans() {
-  local assume_yes=$1 home entry name all svc live="" orphans="" count=0 matched=0 removed=0 failed=0 answer kc_rc
-  if ! keychain_available; then
-    echo "claude-n prune: no macOS Keychain found; nothing to prune" >&2
-    return 0
-  fi
-  home=$(account_home)
-  if [[ -d "$home" ]]; then
-    for entry in "$home"/*/; do
-      [[ -d "$entry" ]] || continue
-      name=$(basename "$entry")
-      [[ "$name" =~ ^[0-9]+$ ]] || continue
-      live+="$(cred_service_for_dir "$home/$name")"$'\n'
-    done
-  fi
-  all=$(keychain_list_credentials)
-  if [[ -z "$all" ]]; then
-    echo "claude-n: no claude-n Keychain credentials found"
-    return 0
-  fi
-  while IFS= read -r svc; do
-    [[ -n "$svc" ]] || continue
-    if printf '%s\n' "$live" | grep -qxF -- "$svc"; then
-      matched=$((matched + 1))
-    else
-      orphans+="$svc"$'\n'
-      count=$((count + 1))
-    fi
-  done <<< "$all"
-  if (( count == 0 )); then
-    echo "claude-n: no orphaned Keychain credentials (all match a live account under $home)"
-    return 0
-  fi
-  # Guard the dangerous --yes case. The sweep trusts that cred_service_for_dir
-  # reproduces Claude Code's naming; if it doesn't -- a wrong/unset CLAUDE_N_HOME,
-  # or a future Claude Code that changed the scheme -- then live accounts' real
-  # entries don't match our live-set and get deleted as "orphans". The tell is
-  # that NONE of the live accounts' computed credentials are actually present in
-  # the Keychain: if even one logged-in account matched, the formula is working.
-  # So under --yes, refuse unless at least one live credential is present; the
-  # interactive path still shows the full list and lets the user decide.
-  if (( matched == 0 )) && (( assume_yes )); then
-    echo "claude-n prune: refusing a --yes sweep: none of the accounts under $home have a matching Keychain credential, so every entry would be treated as an orphan." >&2
-    echo "That can mean a wrong CLAUDE_N_HOME, a Claude Code naming change, or simply that those accounts are all logged out. Point CLAUDE_N_HOME at the right home, or re-run without --yes to review the list first." >&2
-    return 1
-  fi
-  # "Orphan" is judged only against the current CLAUDE_N_HOME: a hash can't be
-  # reversed to its path, so an entry for an account under a different home can't
-  # be told apart from a truly stale one. We therefore always print the full
-  # list and the note below -- even under --yes -- so a non-interactive sweep is
-  # transparent about exactly what it deletes. Logging out a still-valid account
-  # is recoverable (`/login` again), not data loss.
-  echo "claude-n: found $count orphaned Keychain credential(s) with no live account under $home:" >&2
-  printf '%s' "$orphans" | sed 's/^/  /' >&2
-  echo "Note: this only knows accounts under $home; an entry for a different CLAUDE_N_HOME would look orphaned too." >&2
-  if (( assume_yes == 0 )); then
-    printf "Delete these %s credential(s)? [y/N] " "$count" >&2
-    answer=""
-    read -r answer || true
-    case "$answer" in
-      y|Y|yes|YES|Yes) ;;
-      *)
-        echo "claude-n prune: aborted" >&2
-        return 1
-        ;;
-    esac
-  fi
-  while IFS= read -r svc; do
-    [[ -n "$svc" ]] || continue
-    kc_rc=0
-    keychain_forget "$svc" || kc_rc=$?
-    case "$kc_rc" in
-      0) removed=$((removed + 1)) ;;
-      3) echo "claude-n: WARNING: could not delete $svc (login Keychain locked?)" >&2; failed=$((failed + 1)) ;;
-      # 1 (already gone): nothing to do
-    esac
-  done <<< "$orphans"
-  echo "claude-n: removed $removed orphaned Keychain credential(s)"
-  # Signal partial failure so a script can tell a clean sweep from one that hit
-  # a locked/denied Keychain -- matching prune <N>, which returns 1 on an error.
-  if (( failed > 0 )); then return 1; fi
   return 0
 }
 

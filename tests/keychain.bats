@@ -2,9 +2,9 @@
 # Run from the repo root: bats tests/
 #
 # These tests cover credential cleanup: `rm` clearing the macOS Keychain entry
-# for a removed account, and the `prune` command (log out one account, or sweep
-# orphaned entries). They never touch a real keychain: every claude-n run uses a
-# hermetic PATH ($SBX) whose only `security` is a fake backed by a flat file.
+# for a removed account, and `prune <N>` logging one account out. They never
+# touch a real keychain: every claude-n run uses a hermetic PATH ($SBX) whose
+# only `security` is a fake backed by a flat file.
 bats_require_minimum_version 1.5.0
 
 setup() {
@@ -71,17 +71,6 @@ case "$sub" in
     done < "$db"
     mv -f "$db.tmp" "$db"
     [ "$removed" = 1 ] && exit 0 || exit 44 ;;
-  dump-keychain)
-    # Mirror real `security dump-keychain`, which prints a service twice per
-    # item (once as the 0x00000007 attribute, once as "svce"); the code's
-    # grep -oE + sort -u must collapse that back to one. This two-line shape
-    # was captured from a live macOS login Keychain.
-    while IFS= read -r line; do
-      [ -n "$line" ] || continue
-      printf '    0x00000007 <blob>="%s"\n' "$line"
-      printf '    "svce"<blob>="%s"\n' "$line"
-    done < "$db"
-    exit 0 ;;
   *) exit 0 ;;
 esac
 EOS
@@ -239,81 +228,16 @@ db_has() { grep -qxF -- "$1" "$FAKE_KEYCHAIN_DB"; }
   run db_has "$svc2"; [ "$status" -ne 0 ]
 }
 
-@test "prune with no account and no --orphans is a usage error" {
+@test "prune with no account is a usage error" {
   make_sandbox withsec
   run_cn prune
   [ "$status" -ne 0 ]
   [[ "$output" == *"usage"* ]] || false
 }
 
-# --- prune --orphans: sweep entries with no live account ---------------------
-
-@test "prune --orphans removes only unmatched entries, keeping live and default" {
+@test "prune rejects --orphans as an unknown option" {
   make_sandbox withsec
-  local svc2 svc3 orphan default
-  svc2=$(cred_svc "$H/2")
-  svc3=$(cred_svc "$H/3")
-  orphan="Claude Code-credentials-0badf00d"
-  default="Claude Code-credentials"
-  printf '%s\n%s\n%s\n%s\n' "$svc2" "$svc3" "$orphan" "$default" > "$FAKE_KEYCHAIN_DB"
-  mkdir -p "$H/2" "$H/3"          # accounts 2 and 3 are live
-  run_cn prune --orphans --yes
-  [ "$status" -eq 0 ]
-  run db_has "$svc2";    [ "$status" -eq 0 ]
-  run db_has "$svc3";    [ "$status" -eq 0 ]
-  run db_has "$default"; [ "$status" -eq 0 ]
-  run db_has "$orphan";  [ "$status" -ne 0 ]
-}
-
-@test "prune --orphans refuses a --yes sweep when no live accounts exist" {
-  make_sandbox withsec
-  printf '%s\n' "Claude Code-credentials-0badf00d" > "$FAKE_KEYCHAIN_DB"
-  # $H has no numeric account dirs, so no live credential can match.
-  run_cn prune --orphans --yes
+  run_cn prune --orphans
   [ "$status" -ne 0 ]
-  [[ "$output" == *"refusing"* ]] || false
-  run db_has "Claude Code-credentials-0badf00d"; [ "$status" -eq 0 ]
-}
-
-@test "prune --orphans refuses a --yes sweep when no live account matches the Keychain" {
-  make_sandbox withsec
-  # Accounts 2 and 3 exist on disk, but the Keychain holds only an unrelated
-  # entry -- none of their computed credentials are present (wrong CLAUDE_N_HOME
-  # or a Claude Code naming change), so the live-set can't be trusted.
-  mkdir -p "$H/2" "$H/3"
-  printf '%s\n' "Claude Code-credentials-0badf00d" > "$FAKE_KEYCHAIN_DB"
-  run_cn prune --orphans --yes
-  [ "$status" -ne 0 ]
-  [[ "$output" == *"refusing"* ]] || false
-  run db_has "Claude Code-credentials-0badf00d"; [ "$status" -eq 0 ]
-}
-
-@test "prune --orphans returns non-zero and keeps the entry when a delete errors" {
-  make_sandbox withsec
-  local svc2
-  svc2=$(cred_svc "$H/2")
-  mkdir -p "$H/2"                         # account 2 is live and matches, so the guard passes
-  printf '%s\n%s\n' "$svc2" "Claude Code-credentials-0badf00d" > "$FAKE_KEYCHAIN_DB"
-  run env PATH="$SBX" HOME="$HOME" CLAUDE_N_HOME="$H" FAKE_KEYCHAIN_ERROR=36 \
-    FAKE_KEYCHAIN_DB="$FAKE_KEYCHAIN_DB" bin/claude-n prune --orphans --yes
-  [ "$status" -ne 0 ]
-  [[ "$output" == *"WARNING"* ]] || false
-  run db_has "Claude Code-credentials-0badf00d"; [ "$status" -eq 0 ]
-}
-
-@test "prune --orphans reports success and changes nothing when there are none" {
-  make_sandbox withsec
-  local svc2
-  svc2=$(cred_svc "$H/2")
-  printf '%s\n' "$svc2" > "$FAKE_KEYCHAIN_DB"
-  mkdir -p "$H/2"
-  run_cn prune --orphans --yes
-  [ "$status" -eq 0 ]
-  run db_has "$svc2"; [ "$status" -eq 0 ]
-}
-
-@test "prune --orphans does not accept an account number too" {
-  make_sandbox withsec
-  run_cn prune --orphans 2
-  [ "$status" -ne 0 ]
+  [[ "$output" == *"unknown option"* ]] || false
 }
